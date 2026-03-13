@@ -1,0 +1,47 @@
+# Bootstrap HTTP-only server for initial SSL certificate setup
+# This config allows nginx to start without SSL certificates
+# After obtaining SSL cert, switch to default.conf
+
+server {
+    listen 80;
+    server_name dev.discountmum.co.uk;
+
+    root /var/www/src/public;
+    index index.php index.html;
+
+    charset utf-8;
+
+    # Logging
+    access_log /var/log/nginx/dev-access.log;
+    error_log /var/log/nginx/dev-error.log;
+
+    # ACME challenge для Let's Encrypt
+    location ^~ /.well-known/acme-challenge/ {
+        root /var/www/certbot;
+        allow all;
+    }
+
+    # Laravel routes
+    location / {
+        try_files $uri $uri/ /index.php?$query_string;
+    }
+
+    # PHP-FPM
+    location ~ \.php$ {
+        fastcgi_pass coupon-dev-php-fpm:9000;
+        fastcgi_index index.php;
+        fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+        include fastcgi_params;
+
+        fastcgi_buffers 16 16k;
+        fastcgi_buffer_size 32k;
+        fastcgi_read_timeout 300;
+    }
+
+    # Deny access to hidden files
+    location ~ /\. {
+        deny all;
+        access_log off;
+        log_not_found off;
+    }
+}

@@ -1,0 +1,172 @@
+version: '3.8'
+
+networks:
+  coupon-dev-network:
+    driver: bridge
+
+volumes:
+  coupon-dev-mysql-data:
+    driver: local
+  coupon-dev-redis-data:
+    driver: local
+  certbot-etc:
+    driver: local
+  certbot-var:
+    driver: local
+  certbot-webroot:
+    driver: local
+
+services:
+  # Nginx - веб-сервер с SSL
+  nginx:
+    container_name: coupon-dev-nginx
+    build:
+      context: ./docker/dev/nginx
+      dockerfile: Dockerfile
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./src:/var/www/src:ro
+      - ./docker/dev/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./docker/dev/nginx/default.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./docker/dev/nginx/.htpasswd:/etc/nginx/.htpasswd:ro
+      - certbot-etc:/etc/letsencrypt
+      - certbot-var:/var/lib/letsencrypt
+      - certbot-webroot:/var/www/certbot
+    depends_on:
+      - php-fpm
+    networks:
+      - coupon-dev-network
+    restart: unless-stopped
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # PHP-FPM - обработка PHP
+  php-fpm:
+    container_name: coupon-dev-php-fpm
+    build:
+      context: ./docker/dev/php-fpm
+      dockerfile: Dockerfile
+    volumes:
+      - ./src:/var/www/src
+    environment:
+      - DB_HOST=coupon-dev-mysql
+      - REDIS_HOST=coupon-dev-redis
+      - APP_ENV=development
+    depends_on:
+      - mysql
+      - redis
+    networks:
+      - coupon-dev-network
+    restart: unless-stopped
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # MySQL - база данных
+  mysql:
+    container_name: coupon-dev-mysql
+    image: mysql:8.0
+    command: --default-authentication-plugin=mysql_native_password
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-root_secret_dev}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-coupon_dev}
+      MYSQL_USER: ${MYSQL_USER:-coupon_user}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-secret_dev}
+    volumes:
+      - coupon-dev-mysql-data:/var/lib/mysql
+      - ./docker/dev/mysql/my.cnf:/etc/mysql/conf.d/custom.cnf:ro
+    networks:
+      - coupon-dev-network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost"]
+      timeout: 5s
+      retries: 10
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # Redis - кэш, сессии, очереди
+  redis:
+    container_name: coupon-dev-redis
+    image: redis:7-alpine
+    command: redis-server --appendonly yes --requirepass ${REDIS_PASSWORD:-redis_secret_dev}
+    volumes:
+      - coupon-dev-redis-data:/data
+    networks:
+      - coupon-dev-network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "--raw", "incr", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "5m"
+        max-file: "3"
+
+  # Worker - обработка очередей
+  worker:
+    container_name: coupon-dev-worker
+    build:
+      context: ./docker/dev/worker
+      dockerfile: Dockerfile
+    volumes:
+      - ./src:/var/www/src
+    depends_on:
+      - mysql
+      - redis
+      - php-fpm
+    networks:
+      - coupon-dev-network
+    restart: unless-stopped
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # Scheduler - Laravel cron задачи
+  scheduler:
+    container_name: coupon-dev-scheduler
+    build:
+      context: ./docker/dev/scheduler
+      dockerfile: Dockerfile
+    volumes:
+      - ./src:/var/www/src
+    depends_on:
+      - mysql
+      - redis
+      - php-fpm
+    networks:
+      - coupon-dev-network
+    restart: unless-stopped
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # Certbot - Let's Encrypt SSL сертификаты
+  certbot:
+    container_name: coupon-dev-certbot
+    image: certbot/certbot
+    volumes:
+      - certbot-etc:/etc/letsencrypt
+      - certbot-var:/var/lib/letsencrypt
+      - certbot-webroot:/var/www/certbot
+    entrypoint: "/bin/sh -c 'trap exit TERM; while :; do certbot renew; sleep 12h & wait $${!}; done;'"
+    networks:
+      - coupon-dev-network
+    restart: unless-stopped

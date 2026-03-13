@@ -1,0 +1,184 @@
+version: '3.8'
+
+networks:
+  coupon-prod-network:
+    driver: bridge
+
+volumes:
+  coupon-prod-mysql-data:
+    driver: local
+  coupon-prod-redis-data:
+    driver: local
+  certbot-etc:
+    driver: local
+  certbot-var:
+    driver: local
+  certbot-webroot:
+    driver: local
+
+services:
+  # Nginx - веб-сервер с SSL для production
+  nginx:
+    container_name: coupon-prod-nginx
+    build:
+      context: ./docker/prod/nginx
+      dockerfile: Dockerfile
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./src:/var/www/src:ro
+      - ./docker/prod/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./docker/prod/nginx/default.conf:/etc/nginx/conf.d/default.conf:ro
+      - certbot-etc:/etc/letsencrypt
+      - certbot-var:/var/lib/letsencrypt
+      - certbot-webroot:/var/www/certbot
+    depends_on:
+      - php-fpm
+    networks:
+      - coupon-prod-network
+    restart: always
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  # PHP-FPM - обработка PHP (production)
+  php-fpm:
+    container_name: coupon-prod-php-fpm
+    build:
+      context: ./docker/prod/php-fpm
+      dockerfile: Dockerfile
+    volumes:
+      - ./src:/var/www/src
+    environment:
+      - DB_HOST=coupon-prod-mysql
+      - REDIS_HOST=coupon-prod-redis
+      - APP_ENV=production
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - coupon-prod-network
+    restart: always
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  # MySQL - база данных (production)
+  mysql:
+    container_name: coupon-prod-mysql
+    image: mysql:8.0
+    command: --default-authentication-plugin=mysql_native_password --max_connections=200
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-coupon_prod}
+      MYSQL_USER: ${MYSQL_USER:-coupon_user}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD}
+    volumes:
+      - coupon-prod-mysql-data:/var/lib/mysql
+      - ./docker/prod/mysql/my.cnf:/etc/mysql/conf.d/custom.cnf:ro
+    networks:
+      - coupon-prod-network
+    restart: always
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u${MYSQL_USER}", "-p${MYSQL_PASSWORD}"]
+      timeout: 5s
+      retries: 10
+      interval: 10s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "20m"
+        max-file: "5"
+
+  # Redis - кэш, сессии, очереди (production)
+  redis:
+    container_name: coupon-prod-redis
+    image: redis:7-alpine
+    command: redis-server --appendonly yes --requirepass ${REDIS_PASSWORD} --maxmemory 256mb --maxmemory-policy allkeys-lru
+    volumes:
+      - coupon-prod-redis-data:/data
+    networks:
+      - coupon-prod-network
+    restart: always
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD}", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "5m"
+        max-file: "3"
+
+  # Worker - обработка очередей (production)
+  worker:
+    container_name: coupon-prod-worker
+    build:
+      context: ./docker/prod/worker
+      dockerfile: Dockerfile
+    volumes:
+      - ./src:/var/www/src
+    environment:
+      - APP_ENV=production
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      php-fpm:
+        condition: service_started
+    networks:
+      - coupon-prod-network
+    restart: always
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  # Scheduler - Laravel cron задачи (production)
+  scheduler:
+    container_name: coupon-prod-scheduler
+    build:
+      context: ./docker/prod/scheduler
+      dockerfile: Dockerfile
+    volumes:
+      - ./src:/var/www/src
+    environment:
+      - APP_ENV=production
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      php-fpm:
+        condition: service_started
+    networks:
+      - coupon-prod-network
+    restart: always
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  # Certbot - Let's Encrypt SSL сертификаты (production)
+  certbot:
+    container_name: coupon-prod-certbot
+    image: certbot/certbot
+    volumes:
+      - certbot-etc:/etc/letsencrypt
+      - certbot-var:/var/lib/letsencrypt
+      - certbot-webroot:/var/www/certbot
+    entrypoint: "/bin/sh -c 'trap exit TERM; while :; do certbot renew; sleep 12h & wait $${!}; done;'"
+    networks:
+      - coupon-prod-network
+    restart: always
